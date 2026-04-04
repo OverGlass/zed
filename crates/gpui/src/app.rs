@@ -182,6 +182,14 @@ impl Application {
     where
         F: 'static + FnOnce(&mut App),
     {
+        // On iOS, `platform.run()` returns immediately (unlike macOS where it
+        // blocks in the event loop). When `self` is dropped after `run()`
+        // returns, the `Rc<AppCell>` refcount can hit zero, freeing the
+        // AppCell while window callbacks still hold `Weak` references →
+        // EXC_BAD_ACCESS. Leaking one clone keeps the AppCell alive forever.
+        #[cfg(target_os = "ios")]
+        std::mem::forget(self.0.clone());
+
         let this = self.0.clone();
         let platform = self.0.borrow().platform.clone();
         platform.run(Box::new(move || {
