@@ -1,7 +1,7 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset, AtlasKey,
     AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
     Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
     DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
@@ -914,6 +914,10 @@ pub struct Window {
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     display_id: Option<DisplayId>,
     sprite_atlas: Arc<dyn PlatformAtlas>,
+    /// Per-`RenderImage` epoch that was last uploaded to the atlas.
+    /// Used by [`Window::paint_image_versioned`] to skip GPU uploads
+    /// when the caller's version matches the stored value.
+    image_versions: FxHashMap<RenderImageParams, u64>,
     text_system: Arc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -1419,6 +1423,7 @@ impl Window {
             platform_window,
             display_id,
             sprite_atlas,
+            image_versions: FxHashMap::default(),
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -3035,7 +3040,7 @@ impl Window {
                 .map_err(|_| {
                     #[cfg(debug_assertions)]
                     {
-                        anyhow::anyhow!(
+                        anyhow!(
                             "invalid element state type for id, requested {:?}, actual: {:?}",
                             std::any::type_name::<S>(),
                             type_name
@@ -3044,7 +3049,7 @@ impl Window {
 
                     #[cfg(not(debug_assertions))]
                     {
-                        anyhow::anyhow!(
+                        anyhow!(
                             "invalid element state type for id, requested {:?}",
                             std::any::type_name::<S>(),
                         )
@@ -3689,6 +3694,95 @@ impl Window {
         Ok(())
     }
 
+    /// Paint a BGRA-backed image into the scene, uploading new pixels to the
+    /// GPU atlas tile only when `version` differs from the value supplied on
+    /// the previous paint. The `RenderImage` passed here must have been built
+    /// via [`RenderImage::new_bgra`] — otherwise this returns an error.
+    ///
+    /// Intended for video or live-update pixel sources: the decoder writes
+    /// into the image's BGRA buffer, bumps its epoch, and the paint closure
+    /// passes the new epoch as `version`. When `version` has not advanced
+    /// since the last call for this image, no GPU upload happens and the
+    /// existing atlas tile is reused (a single cache hit, one sprite
+    /// submitted to the scene).
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_image_versioned(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        grayscale: bool,
+        version: u64,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+
+        if !data.is_bgra() {
+            anyhow::bail!("paint_image_versioned requires a BGRA-backed RenderImage");
+        }
+
+        let scale_factor = self.scale_factor();
+        let scaled_bounds = bounds.scale(scale_factor);
+        let params = RenderImageParams {
+            image_id: data.id,
+            frame_index: 0,
+        };
+        let key: AtlasKey = params.clone().into();
+        let size = data.size(0);
+
+        let last_version = self.image_versions.get(&params).copied();
+        let need_refresh = last_version != Some(version);
+
+        // Hold the decoder buffer for the entire upload/allocate path so
+        // the decoder cannot race writes against the GPU copy.
+        let bytes_guard = data
+            .bgra_bytes()
+            .ok_or_else(|| anyhow!("render image has no bgra buffer"))?;
+        let bytes: &[u8] = bytes_guard.as_slice();
+
+        let tile = if need_refresh {
+            match self.sprite_atlas.update(&key, bytes)? {
+                Some(tile) => tile,
+                None => {
+                    // First time: allocate a tile via the standard path.
+                    self.sprite_atlas
+                        .get_or_insert_with(&key, &mut || {
+                            Ok(Some((size, Cow::Borrowed(bytes))))
+                        })?
+                        .context("failed to allocate atlas tile")?
+                }
+            }
+        } else {
+            // Version hasn't advanced — retrieve the existing tile.
+            self.sprite_atlas
+                .get_or_insert_with(&key, &mut || {
+                    Ok(Some((size, Cow::Borrowed(bytes))))
+                })?
+                .context("atlas tile unexpectedly missing")?
+        };
+        drop(bytes_guard);
+
+        self.image_versions.insert(params, version);
+
+        let content_mask = self.content_mask().scale(scale_factor);
+        let corner_radii = corner_radii.scale(scale_factor);
+        let opacity = self.element_opacity();
+
+        self.next_frame.scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale,
+            bounds: scaled_bounds
+                .map_origin(|origin| origin.floor())
+                .map_size(|size| size.ceil()),
+            content_mask,
+            corner_radii,
+            tile,
+            opacity,
+        });
+        Ok(())
+    }
+
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
@@ -3718,6 +3812,7 @@ impl Window {
             };
 
             self.sprite_atlas.remove(&params.clone().into());
+            self.image_versions.remove(&params);
         }
 
         Ok(())

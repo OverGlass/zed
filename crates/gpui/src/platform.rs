@@ -1008,6 +1008,20 @@ pub trait PlatformAtlas {
         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> Result<Option<AtlasTile>>;
     fn remove(&self, key: &AtlasKey);
+
+    /// Refresh an already-allocated tile's GPU pixels with new bytes,
+    /// keyed by `key`. Returns `Some(tile)` when the tile existed and the
+    /// update was queued or applied; returns `Ok(None)` when no tile has
+    /// been allocated for `key` yet (callers should fall back to
+    /// [`PlatformAtlas::get_or_insert_with`] in that case) or when the
+    /// backend does not support in-place updates.
+    ///
+    /// The input bytes must match the tile's `Bounds<DevicePixels>` size
+    /// and the texture's pixel format (BGRA8 for image tiles).
+    fn update(&self, key: &AtlasKey, bytes: &[u8]) -> Result<Option<AtlasTile>> {
+        let _ = (key, bytes);
+        Ok(None)
+    }
 }
 
 #[doc(hidden)]

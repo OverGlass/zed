@@ -59,6 +59,16 @@ impl PlatformAtlas for MetalAtlas {
         }
     }
 
+    fn update(&self, key: &AtlasKey, bytes: &[u8]) -> Result<Option<AtlasTile>> {
+        let lock = self.0.lock();
+        let Some(tile) = lock.tiles_by_key.get(key).cloned() else {
+            return Ok(None);
+        };
+        let texture = lock.texture(tile.texture_id);
+        texture.upload(tile.bounds, bytes);
+        Ok(Some(tile))
+    }
+
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
         let Some(id) = lock.tiles_by_key.remove(key).map(|v| v.texture_id) else {

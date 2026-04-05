@@ -101,6 +101,15 @@ impl PlatformAtlas for WgpuAtlas {
         }
     }
 
+    fn update(&self, key: &AtlasKey, bytes: &[u8]) -> Result<Option<AtlasTile>> {
+        let mut lock = self.0.lock();
+        let Some(tile) = lock.tiles_by_key.get(key).cloned() else {
+            return Ok(None);
+        };
+        lock.upload_texture(tile.texture_id, tile.bounds, bytes);
+        Ok(Some(tile))
+    }
+
     fn remove(&self, key: &AtlasKey) {
         let mut lock = self.0.lock();
 
