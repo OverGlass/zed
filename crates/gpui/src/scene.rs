@@ -718,6 +718,11 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(target_os = "macos")]
     pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    /// Type-erased external texture handle for platforms that render video
+    /// through the wgpu surface pipeline (iOS zero-copy GL→Metal path).
+    /// The wgpu renderer downcasts this to the concrete texture view type.
+    #[cfg(target_os = "ios")]
+    pub external_texture: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl From<PaintSurface> for Primitive {
@@ -725,6 +730,37 @@ impl From<PaintSurface> for Primitive {
         Primitive::Surface(surface)
     }
 }
+
+/// An IOSurface handle for zero-copy video rendering on iOS.
+/// Stored as `Arc<dyn Any>` in `PaintSurface.external_texture`.
+/// The wgpu renderer downcasts this to create a Metal texture.
+#[cfg(target_os = "ios")]
+pub struct ExternalIOSurface {
+    /// Raw `IOSurfaceRef` pointer. The `Arc<ExternalIOSurface>` ensures
+    /// this stays alive while the renderer references it.
+    pub surface_ptr: *mut std::ffi::c_void,
+    /// Pixel width of the IOSurface.
+    pub width: u32,
+    /// Pixel height of the IOSurface.
+    pub height: u32,
+    /// Drop guard that keeps the source alive while the renderer references it.
+    pub drop_guard: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+#[cfg(target_os = "ios")]
+impl std::fmt::Debug for ExternalIOSurface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalIOSurface")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish()
+    }
+}
+
+#[cfg(target_os = "ios")]
+unsafe impl Send for ExternalIOSurface {}
+#[cfg(target_os = "ios")]
+unsafe impl Sync for ExternalIOSurface {}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[expect(missing_docs)]

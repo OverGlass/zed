@@ -39,6 +39,10 @@ font-kit = { git = "https://github.com/zed-industries/font-kit", rev = "11052312
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 pollster.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLDevice", "MTLTexture", "MTLResource", "MTLAllocation", "objc2-io-surface"] }
+objc2-io-surface = "0.3"
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = "0.4"

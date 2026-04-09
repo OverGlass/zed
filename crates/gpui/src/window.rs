@@ -3803,6 +3803,31 @@ impl Window {
         });
     }
 
+    /// Paint an external GPU texture surface (iOS zero-copy video path).
+    ///
+    /// `external_texture` is an `Arc<wgpu::TextureView>` type-erased to `Any`.
+    /// The wgpu renderer downcasts it during drawing.
+    #[cfg(target_os = "ios")]
+    pub fn paint_surface_external(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        external_texture: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let bounds = bounds.scale(scale_factor);
+        let content_mask = self.content_mask().scale(scale_factor);
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            external_texture: Some(external_texture),
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {

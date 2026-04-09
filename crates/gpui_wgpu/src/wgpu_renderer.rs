@@ -91,6 +91,7 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    surfaces_bgra: wgpu::RenderPipeline,
 }
 
 struct WgpuBindGroupLayouts {
@@ -98,6 +99,7 @@ struct WgpuBindGroupLayouts {
     instances: wgpu::BindGroupLayout,
     instances_with_texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    surfaces_bgra: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -599,11 +601,47 @@ impl WgpuRenderer {
             ],
         });
 
+        let surfaces_bgra =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("surfaces_bgra_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                std::mem::size_of::<SurfaceParams>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
         WgpuBindGroupLayouts {
             globals,
             instances,
             instances_with_texture,
             surfaces,
+            surfaces_bgra,
         }
     }
 
@@ -864,6 +902,18 @@ impl WgpuRenderer {
             &layouts.globals,
             &layouts.surfaces,
             wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
+        let surfaces_bgra = create_pipeline(
+            "surfaces_bgra",
+            "vs_surface_bgra",
+            "fs_surface_bgra",
+            &layouts.globals,
+            &layouts.surfaces_bgra,
+            wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
             1,
             &shader_module,
@@ -879,6 +929,7 @@ impl WgpuRenderer {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            surfaces_bgra,
         }
     }
 
@@ -1189,6 +1240,12 @@ impl WgpuRenderer {
                         label: Some("main_encoder"),
                     });
 
+            // Textures imported from external sources (iOS video surfaces) must
+            // outlive both the render pass AND queue.submit(). Declared here so
+            // they drop after submit at the end of the loop iteration.
+            #[cfg(target_os = "ios")]
+            let mut surface_textures: Vec<wgpu::Texture> = Vec::new();
+
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("main_pass"),
@@ -1280,10 +1337,21 @@ impl WgpuRenderer {
                                 &mut instance_offset,
                                 &mut pass,
                             ),
-                        PrimitiveBatch::Surfaces(_surfaces) => {
-                            // Surfaces are macOS-only for video playback
-                            // Not implemented for Linux/wgpu
-                            true
+                        PrimitiveBatch::Surfaces(surfaces) => {
+                            #[cfg(target_os = "ios")]
+                            {
+                                self.draw_surfaces_bgra(
+                                    &scene.surfaces[surfaces],
+                                    &mut instance_offset,
+                                    &mut pass,
+                                    &mut surface_textures,
+                                )
+                            }
+                            #[cfg(not(target_os = "ios"))]
+                            {
+                                let _ = surfaces;
+                                true
+                            }
                         }
                     };
                     if !ok {
@@ -1499,6 +1567,157 @@ impl WgpuRenderer {
         pass.set_bind_group(1, &bind_group, &[]);
         pass.draw(0..4, 0..instance_count);
         true
+    }
+
+    #[cfg(target_os = "ios")]
+    fn draw_surfaces_bgra(
+        &self,
+        surfaces: &[gpui::PaintSurface],
+        instance_offset: &mut u64,
+        pass: &mut wgpu::RenderPass<'_>,
+        texture_keepalive: &mut Vec<wgpu::Texture>,
+    ) -> bool {
+        let resources = self.resources();
+        for surface in surfaces {
+            let external = match surface
+                .external_texture
+                .as_ref()
+                .and_then(|t| t.downcast_ref::<gpui::ExternalIOSurface>())
+            {
+                Some(ext) => ext,
+                None => continue,
+            };
+
+            // Create Metal texture from IOSurface (zero-copy).
+            // The texture must outlive the render pass — push it into the keepalive vec.
+            let (texture, texture_view) =
+                match Self::iosurface_to_wgpu_texture(&resources.device, external) {
+                    Ok(tv) => tv,
+                    Err(e) => {
+                        warn!("Failed to create texture from IOSurface: {e}");
+                        continue;
+                    }
+                };
+            texture_keepalive.push(texture);
+
+            let params = SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+            };
+            let params_bytes = bytemuck::bytes_of(&params);
+            let Some((offset, size)) =
+                self.write_to_instance_buffer(instance_offset, params_bytes)
+            else {
+                return false;
+            };
+
+            let bind_group =
+                resources
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("surface_bgra_bind_group"),
+                        layout: &resources.bind_group_layouts.surfaces_bgra,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.instance_binding(offset, size),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&texture_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &resources.atlas_sampler,
+                                ),
+                            },
+                        ],
+                    });
+
+            pass.set_pipeline(&resources.pipelines.surfaces_bgra);
+            pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+            pass.set_bind_group(1, &bind_group, &[]);
+            pass.draw(0..4, 0..1);
+        }
+        true
+    }
+
+    /// Creates a wgpu Texture + TextureView from an IOSurface via Metal's zero-copy interop.
+    /// Returns both so the Texture stays alive while the view is used.
+    #[cfg(target_os = "ios")]
+    fn iosurface_to_wgpu_texture(
+        device: &wgpu::Device,
+        external: &gpui::ExternalIOSurface,
+    ) -> anyhow::Result<(wgpu::Texture, wgpu::TextureView)> {
+        use anyhow::anyhow;
+
+        let hal_texture = unsafe {
+            let metal_device_guard = device
+                .as_hal::<wgpu::hal::api::Metal>()
+                .ok_or_else(|| anyhow!("wgpu device is not Metal-backed"))?;
+
+            let raw_mtl_device = metal_device_guard.raw_device();
+
+            use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
+
+            let desc =
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    external.width as usize,
+                    external.height as usize,
+                    false,
+                );
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+
+            let iosurface_ref =
+                &*(external.surface_ptr as *const objc2_io_surface::IOSurfaceRef);
+            let mtl_texture = raw_mtl_device
+                .newTextureWithDescriptor_iosurface_plane(
+                    &desc,
+                    iosurface_ref,
+                    0,
+                )
+                .ok_or_else(|| {
+                    anyhow!("newTextureWithDescriptor:iosurface:plane: returned nil")
+                })?;
+
+            wgpu::hal::metal::Device::texture_from_raw(
+                mtl_texture,
+                wgpu::TextureFormat::Bgra8Unorm,
+                objc2_metal::MTLTextureType::Type2D,
+                1,
+                1,
+                wgpu::hal::CopyExtent {
+                    width: external.width,
+                    height: external.height,
+                    depth: 1,
+                },
+            )
+        };
+
+        let wgpu_texture = unsafe {
+            device.create_texture_from_hal::<wgpu::hal::api::Metal>(
+                hal_texture,
+                &wgpu::TextureDescriptor {
+                    label: Some("ios_video_surface"),
+                    size: wgpu::Extent3d {
+                        width: external.width,
+                        height: external.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+
+        let view = wgpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok((wgpu_texture, view))
     }
 
     unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
